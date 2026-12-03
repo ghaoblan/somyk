@@ -4,17 +4,51 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "somyk-core"
-version = "0.1.0"
-description = "Deterministic physiological data stream chaos fuzzer and real-time integrity verification harness."
+version = "0.2.0"
+description = "Deterministic physiological data stream chaos fuzzer and real-time integrity verification harness for FDA 524B / ISO 14971 testing."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
+authors = [
+    { name = "toilacobemongmo", email = "ghao.blan@outlook.com" },
+]
+keywords = [
+    "ecg",
+    "biosignal",
+    "medtech",
+    "fda-524b",
+    "iso-14971",
+    "chaos-engineering",
+    "fuzzing",
+    "ble",
+    "edf",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Healthcare Industry",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Topic :: Security",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-somyk = "cli:main"
+somyk = "somyk.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/toilacobemongmo/somyk"
+Repository = "https://github.com/toilacobemongmo/somyk"
+Issues = "https://github.com/toilacobemongmo/somyk/issues"
 
 [tool.setuptools.packages.find]
 include = ["somyk*"]

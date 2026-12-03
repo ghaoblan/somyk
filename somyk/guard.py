@@ -32,6 +32,9 @@ class GuardFlag(str, Enum):
     UNSUPPORTED_VERSION = "UNSUPPORTED_VERSION"
     LENGTH_MISMATCH = "LENGTH_MISMATCH"
     CRC_MISMATCH = "CRC_MISMATCH"
+    MAC_MISMATCH = "MAC_MISMATCH"
+    DOWNGRADE_UNAUTHENTICATED = "DOWNGRADE_UNAUTHENTICATED"
+    AUTH_KEY_REQUIRED = "AUTH_KEY_REQUIRED"
     NAN_INF_VALUE = "NAN_INF_VALUE"
     OUT_OF_BOUNDS = "OUT_OF_BOUNDS"
     OUT_OF_ORDER_TIMESTAMP = "OUT_OF_ORDER_TIMESTAMP"
@@ -67,6 +70,19 @@ class GuardConfig:
     baseline_window_samples: int = 180
     baseline_wander_threshold_mV: float = 0.35
     max_abs_baseline_mV: float = 1.0
+    auth_key: bytes | None = None
+
+    @classmethod
+    def for_fs(cls, fs_hz: float, auth_key: bytes | None = None) -> "GuardConfig":
+        """Create a GuardConfig with time-window parameters scaled to fs_hz."""
+        return cls(
+            fs_hz=fs_hz,
+            flatline_min_samples=max(20, int(round(0.10 * fs_hz))),
+            powerline_block_size=max(64, int(round(0.50 * fs_hz))),
+            powerline_step=max(16, int(round(0.125 * fs_hz))),
+            baseline_window_samples=max(64, int(round(0.50 * fs_hz))),
+            auth_key=auth_key,
+        )
 
 
 @dataclass(slots=True)
@@ -227,6 +243,7 @@ class StreamGuard:
 
         self._pwr_buf: deque[float] = deque(maxlen=self.cfg.powerline_block_size)
         self._pwr_since_check = 0
+        self._pwr_flagged = False
         self._goertzel_coeffs: tuple[tuple[float, float], ...] = tuple(
             (freq, 2.0 * math.cos(2.0 * math.pi * freq / self.cfg.fs_hz))
             for freq in self.cfg.powerline_freqs_hz
@@ -252,6 +269,7 @@ class StreamGuard:
         self._replay_q.clear()
         self._pwr_buf.clear()
         self._pwr_since_check = 0
+        self._pwr_flagged = False
         self._baseline_q.clear()
         self._baseline_sum = 0.0
 
@@ -342,15 +360,20 @@ class StreamGuard:
                         oldest = self._replay_fifo.popleft()
                         self._replay_seen.pop(oldest, None)
 
-        # 5. Narrowband 50/60 Hz powerline interference via Goertzel
+        # 5. Narrowband 50/60 Hz powerline interference via Goertzel (latched between steps)
         self._pwr_buf.append(v)
         self._pwr_since_check += 1
-        if len(self._pwr_buf) == cfg.powerline_block_size and self._pwr_since_check >= cfg.powerline_step:
-            self._pwr_since_check = 0
-            for _, coeff in self._goertzel_coeffs:
-                if self._goertzel_ratio(coeff) > cfg.powerline_ratio_threshold:
-                    flags.append(GuardFlag.POWERLINE_INTERFERENCE.value)
-                    break
+        if len(self._pwr_buf) == cfg.powerline_block_size:
+            if self._pwr_since_check >= cfg.powerline_step:
+                self._pwr_since_check = 0
+                self._pwr_flagged = any(
+                    self._goertzel_ratio(coeff) > cfg.powerline_ratio_threshold
+                    for _, coeff in self._goertzel_coeffs
+                )
+            if self._pwr_flagged:
+                flags.append(GuardFlag.POWERLINE_INTERFERENCE.value)
+        else:
+            self._pwr_flagged = False
 
         # 6. Sub-1 Hz baseline wander via O(1) running mean
         if len(self._baseline_q) == cfg.baseline_window_samples:
@@ -483,7 +506,7 @@ class StreamGuard:
         t0_ns = time.perf_counter_ns()
 
         try:
-            frame = unpack_ble_frame(raw)
+            frame = unpack_ble_frame(raw, auth_key=self.cfg.auth_key)
         except ProtocolError as exc:
             flags = [exc.code]
             if exc.code == GuardFlag.BAD_MAGIC.value and _looks_like_formula_bytes(raw):

@@ -210,3 +210,42 @@ def test_all_scenarios_fuzzed_stream_benchmark(mit_bih_data: tuple, transport: s
     assert metrics.latency_us_p50 < 1000.0
     assert metrics.latency_us_p99 < 1000.0
     assert len(metrics.flag_counts) >= 10
+
+
+def test_authenticated_ble_v2_all_scenarios_including_mac_spoof(mit_bih_data: tuple) -> None:
+    samples, fs_hz, _ = mit_bih_data
+    key = b"somyk-v2-auth-secret"
+    res = fuzz_stream(samples, "all", FuzzConfig(seed=42, transport="ble", auth_key=key), fs_hz=fs_hz)
+    assert "mac_spoof" in res.scenarios
+
+    _, _, metrics = StreamGuard(GuardConfig.for_fs(fs_hz, auth_key=key)).process_stream(
+        res.wire_items, transport="ble"
+    )
+    assert metrics.flag_counts.get(GuardFlag.MAC_MISMATCH.value, 0) > 0
+    assert metrics.flag_counts.get(GuardFlag.DOWNGRADE_UNAUTHENTICATED.value, 0) > 0
+    assert metrics.flag_counts.get(GuardFlag.WINDOW_REPLAY.value, 0) > 0
+    assert metrics.flag_counts.get(GuardFlag.PROTOCOL_REPLAY_OR_DUP_SEQ.value, 0) > 0
+    assert metrics.latency_us_p99 < 1000.0
+
+
+def test_clean_and_fuzzed_edf_emg_1000hz(sample_csv_path) -> None:
+    from somyk.protocol import load_samples
+
+    edf_path = sample_csv_path.parent / "emg_sample.edf"
+    samples, fs_hz, _ = load_samples(edf_path)
+    assert fs_hz == 1000.0
+
+    _, _, clean_metrics = StreamGuard(GuardConfig.for_fs(fs_hz)).process_stream(
+        samples_to_csv_lines(samples), transport="csv"
+    )
+    assert clean_metrics.rejected_items == 0
+    assert clean_metrics.flag_counts == {}
+
+    res = fuzz_stream(samples, "all", FuzzConfig(seed=42, transport="csv"), fs_hz=fs_hz)
+    _, _, fuzz_metrics = StreamGuard(GuardConfig.for_fs(fs_hz)).process_stream(
+        res.wire_items, transport="csv"
+    )
+    assert fuzz_metrics.flag_counts.get(GuardFlag.POWERLINE_INTERFERENCE.value, 0) > 0
+    assert fuzz_metrics.flag_counts.get(GuardFlag.BASELINE_WANDER.value, 0) > 0
+    assert fuzz_metrics.flag_counts.get(GuardFlag.WINDOW_REPLAY.value, 0) > 0
+    assert fuzz_metrics.latency_us_p99 < 1000.0

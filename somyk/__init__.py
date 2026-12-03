@@ -8,8 +8,15 @@ from somyk.audit import (
     verify_audit_report,
     write_audit_artifacts,
 )
+from somyk.clinical import (
+    ClinicalImpactReport,
+    detect_r_peaks,
+    estimate_hr_segments,
+    evaluate_clinical_impact,
+)
 from somyk.fuzzer import (
     ALL_SCENARIOS,
+    CRYPTO_SCENARIOS,
     PROTOCOL_SCENARIOS,
     SIGNAL_SCENARIOS,
     FuzzConfig,
@@ -26,22 +33,36 @@ from somyk.guard import (
     StreamGuard,
 )
 from somyk.protocol import (
+    BLE_AUTH_VERSION,
+    BLE_VERSION,
     BLEFrame,
     ProtocolError,
     Sample,
     load_csv_samples,
+    load_edf_samples,
+    load_samples,
     pack_ble_frame,
     samples_to_ble_frames,
     samples_to_csv_lines,
     sha256_bytes,
     unpack_ble_frame,
 )
+from somyk.transport import (
+    UDP_EOF_SENTINEL,
+    UDPChaosSender,
+    UDPGatewayReceiver,
+    run_udp_loopback,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ALL_SCENARIOS",
+    "BLE_AUTH_VERSION",
+    "BLE_VERSION",
     "BLEFrame",
+    "CRYPTO_SCENARIOS",
+    "ClinicalImpactReport",
     "FuzzConfig",
     "FuzzResult",
     "GENESIS_HASH",
@@ -56,13 +77,22 @@ __all__ = [
     "SIGNAL_SCENARIOS",
     "Sample",
     "StreamGuard",
+    "UDP_EOF_SENTINEL",
+    "UDPChaosSender",
+    "UDPGatewayReceiver",
     "build_audit_chain",
     "build_audit_report",
+    "detect_r_peaks",
+    "estimate_hr_segments",
+    "evaluate_clinical_impact",
     "fuzz_stream",
     "load_csv_samples",
+    "load_edf_samples",
+    "load_samples",
     "pack_ble_frame",
     "render_markdown_report",
     "resolve_scenarios",
+    "run_udp_loopback",
     "samples_to_ble_frames",
     "samples_to_csv_lines",
     "sha256_bytes",

@@ -11,7 +11,7 @@ from somyk.guard import GuardDecision, GuardFlag, GuardMetrics
 from somyk.protocol import Sample, samples_to_csv_lines, serialize_csv_stream, sha256_bytes
 
 GENESIS_HASH = "0" * 64
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 # Scenario -> (layer, required_guard_flags, regulatory_reference)
 SCENARIO_SPEC: dict[str, tuple[str, tuple[str, ...], str]] = {
@@ -53,6 +53,11 @@ SCENARIO_SPEC: dict[str, tuple[str, tuple[str, ...], str]] = {
     "out_of_order_timestamp": (
         "protocol",
         (GuardFlag.OUT_OF_ORDER_TIMESTAMP.value,),
+        "FDA 524B",
+    ),
+    "mac_spoof": (
+        "crypto/protocol",
+        (GuardFlag.MAC_MISMATCH.value, GuardFlag.DOWNGRADE_UNAUTHENTICATED.value),
         "FDA 524B",
     ),
     "packet_drop_burst": (
@@ -154,6 +159,7 @@ def build_audit_report(
     sanitized_samples: Sequence[Sample],
     metrics: GuardMetrics,
     include_all_decisions: bool = False,
+    clinical_impact: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble and cryptographically seal a full Somyk verification audit report."""
     sanitized_bytes = (
@@ -196,6 +202,8 @@ def build_audit_report(
         "injection_manifest": [ev.to_dict() for ev in events],
         "audit_chain": audit_chain,
     }
+    if clinical_impact is not None:
+        report["clinical_impact"] = clinical_impact
     report["report_seal_sha256"] = sha256_bytes(canonical_json_bytes(report))
     return report
 
@@ -304,7 +312,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         "| Artifact | SHA-256 |",
         "| :--- | :--- |",
-        f"| Input CSV | `{digests['input_sha256']}` |",
+        f"| Input Stream | `{digests['input_sha256']}` |",
         f"| Mutated Stream | `{digests['mutated_stream_sha256']}` |",
         f"| Sanitized Stream | `{digests['sanitized_stream_sha256']}` |",
         f"| Guard Flag Records | `{digests['guard_flags_sha256']}` |",
@@ -364,6 +372,21 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     for ev in manifest:
         lines.append(
             f"| `{ev['scenario']}` | {ev['layer']} | `[{ev['start_index']}:{ev['end_index']})` | {ev['count']} | {ev['detail']} |"
+        )
+
+    clinical = report.get("clinical_impact")
+    if isinstance(clinical, dict):
+        lines.extend(
+            [
+                "",
+                "## Clinical Downstream Impact (Pan-Tompkins HR: Before vs After Guard)",
+                "",
+                "| Pipeline Stage | Detected Beats | Estimated HR (bpm) | Abs Error vs Clean (bpm) | Parse Errors / Blocked |",
+                "| :--- | :---: | :---: | :---: | :---: |",
+                f"| Clean Baseline | {clinical['baseline_beats']} | {clinical['baseline_hr_bpm']:.2f} | 0.00 | 0 |",
+                f"| Unprotected Consumer | {clinical['unprotected_beats']} | {clinical['unprotected_hr_bpm']:.2f} | {clinical['unprotected_hr_error_bpm']:.2f} | {clinical['unprotected_parse_errors']} parse errors |",
+                f"| **Somyk Guarded Consumer** | **{clinical['guarded_beats']}** | **{clinical['guarded_hr_bpm']:.2f}** | **{clinical['guarded_hr_error_bpm']:.2f}** | **{clinical['corrupt_items_blocked']} items quarantined** |",
+            ]
         )
 
     lines.extend(

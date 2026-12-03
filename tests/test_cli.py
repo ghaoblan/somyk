@@ -68,3 +68,79 @@ def test_cli_run_and_verify_roundtrip(tmp_path: Path, transport: str) -> None:
     )
     assert tamper_proc.returncode == 1
     assert "FAIL:" in tamper_proc.stdout
+
+
+def test_cli_clinical_eval_auth_ble_edf_and_udp_loopback(tmp_path: Path) -> None:
+    # 1. CSV + --clinical-eval
+    csv_dir = tmp_path / "cli_clinical"
+    proc_csv = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "run",
+            "--input",
+            str(SAMPLE_CSV),
+            "--scenario",
+            "all",
+            "--clinical-eval",
+            "--out-dir",
+            str(csv_dir),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_csv.returncode == 0, proc_csv.stderr
+    assert "Clinical HR Impact" in proc_csv.stdout
+    rep = json.loads((csv_dir / "audit_report.json").read_text(encoding="utf-8"))
+    assert "clinical_impact" in rep
+    assert rep["clinical_impact"]["guarded_hr_error_bpm"] < rep["clinical_impact"]["unprotected_hr_error_bpm"]
+
+    # 2. BLE v2 HMAC-SHA256 via stream --loopback
+    udp_dir = tmp_path / "cli_udp"
+    proc_udp = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "stream",
+            "--loopback",
+            "--input",
+            str(SAMPLE_CSV),
+            "--transport",
+            "ble",
+            "--auth-key",
+            "cli-secret-key",
+            "--clinical-eval",
+            "--out-dir",
+            str(udp_dir),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_udp.returncode == 0, proc_udp.stderr
+    assert "10/10 DETECTED" in proc_udp.stdout
+
+    # 3. EDF sample run
+    edf_dir = tmp_path / "cli_edf"
+    proc_edf = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_PATH),
+            "run",
+            "--input",
+            str(SAMPLE_CSV.parent / "emg_sample.edf"),
+            "--scenario",
+            "all",
+            "--out-dir",
+            str(edf_dir),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_edf.returncode == 0, proc_edf.stderr
+    assert "9/9 DETECTED" in proc_edf.stdout

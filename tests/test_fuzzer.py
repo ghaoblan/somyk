@@ -61,3 +61,18 @@ def test_fuzz_short_stream_and_error_guards(clean_synthetic_samples: list[Sample
         fuzz_stream(short[:40], "all", FuzzConfig(seed=7, transport="csv"), fs_hz=360.0)
     with pytest.raises(ValueError):
         fuzz_stream(short, "all", FuzzConfig(seed=7, transport="udp"), fs_hz=360.0)
+    with pytest.raises(ValueError):
+        fuzz_stream(short, "mac_spoof", FuzzConfig(seed=7, transport="csv"), fs_hz=360.0)
+    with pytest.raises(ValueError):
+        fuzz_stream(short, "mac_spoof", FuzzConfig(seed=7, transport="ble"), fs_hz=360.0)
+
+
+def test_mac_spoof_scenario_seed_determinism(mit_bih_data: tuple) -> None:
+    samples, fs_hz, _ = mit_bih_data
+    key = b"somyk-ble-hmac-secret"
+    r1 = fuzz_stream(samples, "mac_spoof", FuzzConfig(seed=42, transport="ble", auth_key=key), fs_hz=fs_hz)
+    r2 = fuzz_stream(samples, "mac_spoof", FuzzConfig(seed=42, transport="ble", auth_key=key), fs_hz=fs_hz)
+    r3 = fuzz_stream(samples, "mac_spoof", FuzzConfig(seed=99, transport="ble", auth_key=key), fs_hz=fs_hz)
+    assert r1.mutated_sha256 == r2.mutated_sha256
+    assert r1.mutated_sha256 != r3.mutated_sha256
+    assert any(ev.scenario == "mac_spoof" for ev in r1.events)

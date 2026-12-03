@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import math
 import random
+import struct
+import zlib
 from dataclasses import dataclass
 from typing import Sequence
 
 from somyk.protocol import (
+    BLE_CRC_STRUCT,
+    BLE_HEADER_STRUCT,
     BLEFrame,
     Sample,
     estimate_fs_hz,
@@ -35,7 +39,10 @@ SIGNAL_SCENARIOS: tuple[str, ...] = (
     "window_replay",
 )
 
+CRYPTO_SCENARIOS: tuple[str, ...] = ("mac_spoof",)
+
 ALL_SCENARIOS: tuple[str, ...] = SIGNAL_SCENARIOS + PROTOCOL_SCENARIOS
+KNOWN_SCENARIOS: tuple[str, ...] = ALL_SCENARIOS + CRYPTO_SCENARIOS
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +77,7 @@ class FuzzConfig:
     powerline_amp_mV: float = 0.45
     baseline_amp_mV: float = 0.90
     ble_samples_per_frame: int = 10
+    auth_key: bytes | None = None
 
 
 @dataclass(slots=True)
@@ -85,8 +93,11 @@ class FuzzResult:
     events: list[InjectionEvent]
 
 
-def resolve_scenarios(spec: str | Sequence[str]) -> tuple[str, ...]:
-    """Expand scenario keywords ('all', 'protocol', 'signal') or CSV lists."""
+def resolve_scenarios(
+    spec: str | Sequence[str],
+    include_crypto: bool = False,
+) -> tuple[str, ...]:
+    """Expand scenario keywords ('all', 'protocol', 'signal', 'crypto') or lists."""
     if isinstance(spec, str):
         tokens = [tok.strip().lower() for tok in spec.split(",") if tok.strip()]
     else:
@@ -107,16 +118,22 @@ def resolve_scenarios(spec: str | Sequence[str]) -> tuple[str, ...]:
         if token == "all":
             for name in ALL_SCENARIOS:
                 _add(name)
+            if include_crypto:
+                for name in CRYPTO_SCENARIOS:
+                    _add(name)
         elif token == "protocol":
             for name in PROTOCOL_SCENARIOS:
                 _add(name)
         elif token == "signal":
             for name in SIGNAL_SCENARIOS:
                 _add(name)
-        elif token in ALL_SCENARIOS:
+        elif token == "crypto":
+            for name in CRYPTO_SCENARIOS:
+                _add(name)
+        elif token in KNOWN_SCENARIOS:
             _add(token)
         else:
-            valid = ", ".join((*ALL_SCENARIOS, "protocol", "signal", "all"))
+            valid = ", ".join((*KNOWN_SCENARIOS, "protocol", "signal", "crypto", "all"))
             raise ValueError(f"Unknown scenario {token!r}. Valid options: {valid}")
 
     return tuple(resolved)
@@ -320,10 +337,18 @@ def _apply_protocol_layer(
         if proto_replay_sample > clean_idx:
             actions.append((_sample_idx_to_wire_idx(proto_replay_sample, transport, spf, n_wire), "dup_seq"))
 
-    for slot_idx, scenario in enumerate(PROTOCOL_SCENARIOS):
+    proto_order = (
+        "csv_injection",
+        "nan_inf",
+        "truncated_frame",
+        "out_of_order_timestamp",
+        "mac_spoof",
+        "packet_drop_burst",
+    )
+    for slot_idx, scenario in enumerate(proto_order):
         if scenario not in scenarios:
             continue
-        slot_a, slot_b = _slot_bounds(proto_start_sample, n_samples - 10, slot_idx, len(PROTOCOL_SCENARIOS))
+        slot_a, slot_b = _slot_bounds(proto_start_sample, n_samples - 10, slot_idx, len(proto_order))
         anchor_sample = (slot_a + slot_b) // 2
         wire_idx = _sample_idx_to_wire_idx(anchor_sample, transport, spf, n_wire)
         actions.append((wire_idx, scenario))
@@ -425,7 +450,7 @@ def _apply_protocol_layer(
                     )
                 )
             else:
-                ref_frame = unpack_ble_frame(bytes(wire_items[wire_idx]))
+                ref_frame = unpack_ble_frame(bytes(wire_items[wire_idx]), auth_key=cfg.auth_key)
                 bad_pos = rng.randrange(0, len(ref_frame.samples))
                 bad_frames: list[bytes] = []
                 for idx_offset, bad_val in enumerate((float("nan"), float("inf"), float("-inf"))):
@@ -437,7 +462,9 @@ def _apply_protocol_layer(
                                 seq=ref_frame.seq,
                                 time_s=ref_frame.time_s - 0.0005 + (idx_offset * 0.0001),
                                 samples=tuple(mutated),
-                            )
+                                version=ref_frame.version,
+                            ),
+                            auth_key=cfg.auth_key,
                         )
                     )
                 for offset, fb in enumerate(bad_frames):
@@ -515,22 +542,26 @@ def _apply_protocol_layer(
                     )
                 )
             else:
-                curr_frame = unpack_ble_frame(bytes(wire_items[wire_idx]))
-                prev_frame = unpack_ble_frame(bytes(wire_items[wire_idx - 1]))
+                curr_frame = unpack_ble_frame(bytes(wire_items[wire_idx]), auth_key=cfg.auth_key)
+                prev_frame = unpack_ble_frame(bytes(wire_items[wire_idx - 1]), auth_key=cfg.auth_key)
                 spoofed = [
                     pack_ble_frame(
                         BLEFrame(
                             seq=curr_frame.seq,
                             time_s=prev_frame.time_s - delta,
                             samples=curr_frame.samples,
-                        )
+                            version=curr_frame.version,
+                        ),
+                        auth_key=cfg.auth_key,
                     ),
                     pack_ble_frame(
                         BLEFrame(
                             seq=curr_frame.seq,
                             time_s=prev_frame.time_s,
                             samples=curr_frame.samples,
-                        )
+                            version=curr_frame.version,
+                        ),
+                        auth_key=cfg.auth_key,
                     ),
                 ]
                 for offset, fb in enumerate(spoofed):
@@ -545,6 +576,38 @@ def _apply_protocol_layer(
                         detail=f"BLE timestamps rewound by -{delta:.3f} s with valid CRC-32",
                     )
                 )
+
+        elif action == "mac_spoof":
+            valid_raw = bytearray(bytes(wire_items[wire_idx]))
+            ref_frame = unpack_ble_frame(bytes(valid_raw), auth_key=cfg.auth_key)
+            tampered_val = ref_frame.samples[0] + rng.choice((-2.5, 2.5))
+            struct.pack_into("<f", valid_raw, BLE_HEADER_STRUCT.size, tampered_val)
+            crc_off = len(valid_raw) - BLE_CRC_STRUCT.size
+            re_crc = zlib.crc32(memoryview(valid_raw)[:crc_off]) & 0xFFFFFFFF
+            BLE_CRC_STRUCT.pack_into(valid_raw, crc_off, re_crc)
+
+            downgrade = pack_ble_frame(
+                BLEFrame(
+                    seq=ref_frame.seq,
+                    time_s=ref_frame.time_s - 0.0002,
+                    samples=ref_frame.samples,
+                    version=1,
+                ),
+                auth_key=None,
+            )
+            forged_frames = [bytes(valid_raw), downgrade]
+            for offset, fb in enumerate(forged_frames):
+                wire_items.insert(wire_idx + offset, fb)  # type: ignore[arg-type]
+            events.append(
+                InjectionEvent(
+                    scenario=action,
+                    layer="crypto/protocol",
+                    start_index=wire_idx,
+                    end_index=wire_idx + len(forged_frames),
+                    count=len(forged_frames),
+                    detail="forged BLE v2 payload (invalid HMAC, valid CRC-32) + v1 downgrade frame",
+                )
+            )
 
         elif action == "packet_drop_burst":
             desired = 20 if transport == "csv" else 3
@@ -580,7 +643,10 @@ def fuzz_stream(
     if cfg.transport not in ("csv", "ble"):
         raise ValueError(f"Unsupported transport {cfg.transport!r}; expected 'csv' or 'ble'")
 
-    resolved = resolve_scenarios(scenarios)
+    include_crypto = cfg.transport == "ble" and cfg.auth_key is not None
+    resolved = resolve_scenarios(scenarios, include_crypto=include_crypto)
+    if "mac_spoof" in resolved and (cfg.transport != "ble" or cfg.auth_key is None):
+        raise ValueError("Scenario 'mac_spoof' requires transport='ble' and auth_key.")
     effective_fs = fs_hz if fs_hz is not None else estimate_fs_hz(samples)
     rng = random.Random(cfg.seed)
 
@@ -606,7 +672,11 @@ def fuzz_stream(
     if cfg.transport == "csv":
         wire_items: list[str] | list[bytes] = samples_to_csv_lines(working)
     else:
-        wire_items = samples_to_ble_frames(working, samples_per_frame=cfg.ble_samples_per_frame)
+        wire_items = samples_to_ble_frames(
+            working,
+            samples_per_frame=cfg.ble_samples_per_frame,
+            auth_key=cfg.auth_key,
+        )
 
     proto_events = _apply_protocol_layer(
         wire_items=wire_items,
