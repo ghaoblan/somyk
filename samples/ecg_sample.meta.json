@@ -1,0 +1,7 @@
+{
+  "source": "PhysioNet MIT-BIH Arrhythmia Database record 100, channel 0",
+  "fs": 360.0,
+  "seconds": 8.0,
+  "samples": 2880,
+  "file": "ecg_sample.csv"
+}
