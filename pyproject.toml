@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "somyk-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Deterministic physiological data stream chaos fuzzer and real-time integrity verification harness for FDA 524B / ISO 14971 testing."
 readme = "README.md"
 license = "Apache-2.0"
@@ -41,6 +41,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+bench = ["wfdb>=4.1"]
 
 [project.scripts]
 somyk = "somyk.cli:main"
@@ -57,3 +58,6 @@ include = ["somyk*"]
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "strict_perf: strict sub-millisecond wall-clock latency checks (opt-in via SOMYK_STRICT_PERF=1)",
+]

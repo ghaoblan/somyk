@@ -4,21 +4,30 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 
-Deterministic physiological data stream chaos fuzzer, real-time streaming sanitizer (`StreamGuard`), downstream clinical impact evaluator, and tamper-evident SHA-256 verification harness for **FDA 524B** and **ISO 14971** medical telemetry resilience testing.
+Deterministic physiological data stream chaos fuzzer, real-time streaming sanitizer (`StreamGuard`), downstream clinical impact evaluator, and tamper-evident SHA-256 verification harness for engineering resilience testing of medical telemetry, with indicative mappings to **FDA 524B** and **ISO 14971** concerns.
 
-**Zero third-party runtime dependencies** (pure Python 3.10+ standard library; `pytest` for tests).
+> [!IMPORTANT]
+> **Regulatory disclaimer.** Somyk is an engineering test harness. It is **not** a medical device,
+> it is **not** clinically validated, and running it does **not** certify, demonstrate or imply
+> compliance with FDA section 524B, the FDA premarket cybersecurity guidance, ISO 14971, IEC 62304
+> or any other regulation or standard. Scenario-to-standard mappings are indicative engineering
+> labels, not regulatory determinations. Any use of its outputs in a regulatory submission is the
+> sole responsibility of the manufacturer and its qualified regulatory and clinical experts.
+
+**Zero third-party runtime dependencies** (pure Python 3.10+ standard library; `pytest` for tests, `wfdb` only for the optional PhysioNet benchmark).
 
 ## Architecture
 
 ```
-samples/ecg_sample.csv  (PhysioNet MIT-BIH record 100, 360 Hz, 2880 samples)
-samples/emg_sample.edf  (16-bit EDF EMG, 1000 Hz, 8000 samples)
+samples/ecg_sample.csv  (PhysioNet MIT-BIH record 100, 360 Hz, 2880 samples, ODC-By 1.0)
+samples/emg_sample.edf  (synthetic 16-bit EDF EMG-like signal, 1000 Hz, 8000 samples)
         │
         ▼
   somyk.protocol        CSV + EDF/EDF+ loaders & BLE v1 (CRC-32) / v2 (HMAC-SHA256) codec
         │
         ▼
   somyk.fuzzer          Deterministic two-layer fault/attack injector (isolated PRNG seed)
+        │                 + exact ground-truth FaultSpan intervals (samples, seconds, wire items)
         │                 ├─ Protocol/Crypto: CSV/DDE injection, NaN/Inf, truncated frames,
         │                 │                   out-of-order timestamps, drop bursts, mac_spoof
         │                 └─ Signal Layer:    50/60 Hz powerline, baseline wander,
@@ -29,30 +38,85 @@ samples/emg_sample.edf  (16-bit EDF EMG, 1000 Hz, 8000 samples)
         ▼
   somyk.guard           Real-time streaming verifier & microsecond latency profiler
         │
-        ├─▶ somyk.clinical   Deterministic Pan-Tompkins R-peak & HR impact (Before vs After)
+        ├─▶ somyk.evaluation Event-level TP/FP/FN, precision/recall/F1, detection latency
+        ├─▶ somyk.qrs        Pure-stdlib Pan-Tompkins QRS detector + EC57-style beat matching
+        ├─▶ somyk.clinical   R-peak Se/PPV & retention: clean vs fuzzed vs guarded
         └─▶ somyk.audit      SHA-256 hash-chained log & sealed JSON/Markdown audit reports
 ```
 
-## Measured Benchmarks & Clinical Impact
+## Measured Benchmarks
 
-Measured on Windows 11 / Python 3.13 against the included real **MIT-BIH record 100** (`samples/ecg_sample.csv`, 2880 samples @ 360 Hz) and **EDF EMG** (`samples/emg_sample.edf`, 8000 samples @ 1000 Hz) with `seed=42`:
+### PhysioNet event-level benchmark (MIT-BIH 48 records + NSTDB)
 
-| Run Profile | Detection | P50 Latency | P99 Latency | Clean False Positives |
+Full method, per-scenario tables, provenance digests and limitations:
+[`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md) (generated from
+[`benchmarks/benchmark_results.json`](benchmarks/benchmark_results.json)). Each injected fault is scored
+strictly inside its ground-truth interval; FP = alarm episodes of the scenario's flags outside every
+fault span. Headline numbers (192 fuzzed 60-s windows per transport, seed 2026):
+
+| Metric | CSV | BLE v2 (HMAC) |
+| :--- | :---: | :---: |
+| Micro precision / recall / F1 (all scenarios) | 0.862 / 0.998 / 0.925 | 0.874 / 0.998 / 0.932 |
+| Protocol, crypto, lead-off and replay scenarios | P = R = 1.000 | P = R = 1.000 |
+| `powerline_interference` precision / recall | 0.985 / 1.000 | 0.980 / 1.000 |
+| `baseline_wander` precision / recall | 0.383 / 0.979 | 0.385 / 0.979 |
+| R-peak beat errors: unguarded -> guarded -> strict quarantine | 929 -> 470 -> 1406 | 934 -> 472 -> 1438 |
+| Beat retention: guarded / strict quarantine | 98.2 % / 92.9 % | 98.0 % / 92.5 % |
+| Sequential guard latency (P50 / P95 / P99) | 9.1 / 32.1 / 50.7 us (1,036,608 rows) | 57.9 / 172.5 / 278.9 us (104,208 frames) |
+
+- The bundled Pan-Tompkins detector scores **Se 99.74 % / PPV 99.52 %** on the clean 48 records.
+- On **unaltered** recordings `BASELINE_WANDER` fires **64.5 episodes/h** (v0.2 detector: 302.9/h) and
+  `POWERLINE_INTERFERENCE` fires **1.08 episodes/h** (down from 40.8/h in v0.2 after adding the 0.04 mV
+  Goertzel amplitude gate and lowering the energy-ratio threshold to 0.05). MIT-BIH contains real,
+  unlabelled wander and mains residue, so these rates are an upper bound on false alarms and explain
+  why `baseline_wander` precision remains below 1.
+
+#### Clinical Flag-Handling Policy (Hard Reject vs Advisory)
+
+`StreamGuard` separates **integrity failures** (`accepted=False`) from **signal-quality annotations**
+(`accepted=True` with advisory flags):
+
+- **Hard reject (drop & alert):** cryptographic, protocol, parser, replay, and electrode-failure flags
+  (`BAD_MAGIC`, `UNSUPPORTED_VERSION`, `LENGTH_MISMATCH`, `CRC_MISMATCH`, `MAC_MISMATCH`,
+  `DOWNGRADE_UNAUTHENTICATED`, `AUTH_KEY_REQUIRED`, `CSV_INJECTION`, `MALFORMED_DELIMITER`,
+  `TRUNCATED_FRAME`, `NAN_INF_VALUE`, `PROTOCOL_REPLAY_OR_DUP_SEQ`, `OUT_OF_ORDER_TIMESTAMP`,
+  `WINDOW_REPLAY`, `LEAD_OFF_FLATLINE`, `LEAD_OFF_SATURATION`, `OUT_OF_BOUNDS`).
+- **Advisory annotation (keep, annotate, or down-weight — never drop):** `BASELINE_WANDER`,
+  `POWERLINE_INTERFERENCE`, and `PACKET_DROP_GAP`.
+
+Downstream consumers should preserve advisory-flagged samples. On the **192 fuzzed MIT-BIH windows**,
+keeping advisory flags (`guarded`) halves beat errors (CSV `929 -> 470`, `98.2 %` beat retention; BLE v2
+`934 -> 472`, `98.0 %`), whereas dropping all flagged samples (`guarded_strict`) worsens beat errors
+(`1406` CSV / `1438` BLE v2, `92.9 %` / `92.5 %` retention). Under real electrode-motion noise
+(**NSTDB `em` at 6 dB**, records 118 + 119):
+
+- **Unguarded consumer:** Se `98.35 %` / PPV `82.33 %` (`100.00 %` beat retention)
+- **Guarded, advisory flags kept (default policy):** Se `89.88 %` / PPV `83.09 %` (`96.45 %` beat
+  retention) — the remaining Se drop vs unguarded comes from hard `OUT_OF_BOUNDS` / `LEAD_OFF_SATURATION`
+  rejections on extreme motion spikes (1.81 % of `118e06`, 0.79 % of `119e06`) plus QRS detector resets
+  across gaps
+- **Guarded, strict quarantine (all flagged samples dropped):** Se `56.54 %` / PPV `92.46 %` (`71.67 %`
+  beat retention)
+
+### Bundled 8-s sample (`samples/`, seed 42)
+
+Single-machine runs on Windows 11 / Python 3.13 (latency is per wire item: one CSV row, or one 10-sample
+BLE frame; it varies with machine load):
+
+| Run Profile | Event-level Detection | FP / Clean Items Flagged | P50 Latency | P99 Latency |
 | :--- | :---: | :---: | :---: | :---: |
-| CSV (`ecg_sample.csv`, `--scenario all`) | **9/9** | **8.20 us** | **30.85 us** | **0 / 2880** |
-| BLE v2 HMAC-SHA256 (`ecg_sample.csv`, `--auth-key`) | **10/10** | **45.40 us** | **136.53 us** | **0 / 288** |
-| Live UDP Loopback (BLE v2 HMAC-SHA256) | **10/10** | **53.90 us** | **146.24 us** | **0 / 288** |
-| EDF EMG (`emg_sample.edf`, 1000 Hz, `--scenario all`) | **9/9** | **8.20 us** | **61.70 us** | **0 / 8000** |
+| CSV (`ecg_sample.csv`, `--scenario all`) | 9/9 scenarios, 10/10 spans | 0 / 0 of 999 | 9.7 us | 53.4 us |
+| BLE v2 HMAC-SHA256 (`--auth-key`) | 10/10 scenarios, 11/11 spans | 0 / 0 of 89 | 61.7 us | 155.3 us |
+| Live UDP loopback (BLE v2) | 10/10 scenarios, 11/11 spans | 0 / 0 of 89 | 66.3 us | 227.5 us |
+| EDF EMG (synthetic, 1000 Hz) | 9/9 scenarios, 10/10 spans | 0 / 0 of 2639 | 10.4 us | 71.9 us |
 
-### Clinical Downstream Impact (Pan-Tompkins HR: Before vs After Guard)
+The 8-s sample packs every fault into a few seconds, so only a few hundred to a thousand clean items remain
+for false-alarm measurement; use the PhysioNet benchmark for meaningful precision figures.
 
-Evaluating downstream Pan-Tompkins R-peak heart-rate estimation on `samples/ecg_sample.csv` under `--scenario all`:
-
-| Pipeline Stage | Detected Beats | Estimated HR (bpm) | Abs Error vs Clean (bpm) | Parse Errors / Blocked |
-| :--- | :---: | :---: | :---: | :---: |
-| Clean MIT-BIH Baseline | 10 | 74.06 | 0.00 | 0 |
-| Unprotected Consumer (CSV / BLE v2) | 6 | 226.77 | 152.71 | 10 / 11 parse errors |
-| **Somyk Guarded Consumer** | **4** | **65.26** | **8.80** | **143.91 bpm error reduced** |
+`--clinical-eval` on the CSV run (Pan-Tompkins HR, strict quarantine policy): clean 10 beats / 73.9 bpm;
+unprotected consumer 11 beats / 82.0 bpm (8.0 bpm error, 10 parse errors); guarded 5 beats / 67.9 bpm
+(6.1 bpm error). The v0.2 README reported a ~144 bpm error reduction here; that figure was an artifact of
+the previous fragile R-peak detector and is withdrawn.
 
 ## Installation & Quickstart
 
@@ -92,13 +156,31 @@ Verify tamper-evident audit report integrity:
 somyk verify --report artifacts/audit_report.json
 ```
 
-Run the test suite (`68` tests):
+Run the test suite (CI/shared-CPU safe: enforces a generous 10 ms per-item sanity latency guard):
 
 ```bash
 python -m pytest -v
 ```
 
-## Scenarios & Regulatory Mapping
+Run the opt-in strict `< 1 ms` wall-clock latency contract on an idle machine (exact `P50`/`P95`/`P99`
+measurements are in [`benchmarks/BENCHMARK_REPORT.md`](benchmarks/BENCHMARK_REPORT.md)):
+
+```bash
+SOMYK_STRICT_PERF=1 python -m pytest -m strict_perf -v
+```
+
+Reproduce the PhysioNet event-level benchmark (downloads ~120 MB into the gitignored `benchmarks/data/`):
+
+```bash
+pip install -e .[bench]
+python benchmarks/fetch_physionet.py
+python benchmarks/run_physionet_benchmark.py            # full run, ~13 min on 6 cores
+python benchmarks/run_physionet_benchmark.py --quick    # smoke subset, ~1 min
+```
+
+## Scenarios & Indicative Regulatory Mapping
+
+The "Standard Reference" column is an engineering label indicating which concern a scenario exercises; it is not a statement of conformity (see the disclaimer above).
 
 | Scenario | Layer | Injected Fault / Attack | Guard Flag(s) | Standard Reference |
 | :--- | :--- | :--- | :--- | :--- |
@@ -112,6 +194,21 @@ python -m pytest -v
 | `out_of_order_timestamp` | Protocol | Backward / equal timestamps | `OUT_OF_ORDER_TIMESTAMP` | FDA 524B |
 | `packet_drop_burst` | Protocol | Contiguous row/frame drop gap | `PACKET_DROP_GAP` | ISO 14971 |
 | `mac_spoof` | Crypto / Protocol | Forged BLE v2 payload (valid CRC, bad HMAC) + v1 downgrade | `MAC_MISMATCH`, `DOWNGRADE_UNAUTHENTICATED` | FDA 524B |
+
+## Data & Attribution
+
+- `samples/ecg_sample.csv` is an 8-s excerpt of record 100 of the **MIT-BIH Arrhythmia Database**
+  (PhysioNet, [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/)). Cite: Moody GB, Mark RG.
+  *The impact of the MIT-BIH Arrhythmia Database.* IEEE Eng Med Biol 20(3):45-50 (2001),
+  doi:[10.13026/C2F305](https://doi.org/10.13026/C2F305); and Goldberger AL et al. *PhysioBank,
+  PhysioToolkit, and PhysioNet.* Circulation 101(23):e215-e220 (2000).
+- The benchmark additionally downloads the **MIT-BIH Noise Stress Test Database** (ODC-By 1.0):
+  Moody GB, Muldrow WE, Mark RG. *A noise stress test for arrhythmia detectors.* Computers in
+  Cardiology 11:381-384 (1984), doi:[10.13026/C2HS3T](https://doi.org/10.13026/C2HS3T). PhysioNet
+  data are fetched at run time and are not redistributed in this repository.
+- `samples/emg_sample.edf` is a synthetic EMG-like signal generated by the authors.
+
+See [`NOTICE`](NOTICE) for full attribution.
 
 ## Packaging & PyPI Release
 

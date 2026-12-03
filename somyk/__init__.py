@@ -10,28 +10,43 @@ from somyk.audit import (
 )
 from somyk.clinical import (
     ClinicalImpactReport,
+    RPeakImpactReport,
     detect_r_peaks,
     estimate_hr_segments,
     evaluate_clinical_impact,
+    evaluate_rpeak_impact,
+)
+from somyk.evaluation import (
+    DetectionEvaluation,
+    MaskAgreement,
+    clean_region_summary,
+    evaluate_detection,
+    mask_agreement,
+    scenario_metrics,
 )
 from somyk.fuzzer import (
     ALL_SCENARIOS,
     CRYPTO_SCENARIOS,
     PROTOCOL_SCENARIOS,
     SIGNAL_SCENARIOS,
+    FaultSpan,
     FuzzConfig,
     FuzzResult,
     InjectionEvent,
+    compute_fault_spans,
     fuzz_stream,
     resolve_scenarios,
 )
 from somyk.guard import (
+    BaselineWanderTracker,
     GuardConfig,
     GuardDecision,
     GuardFlag,
     GuardMetrics,
+    PowerlineTracker,
     StreamGuard,
 )
+from somyk.qrs import BeatMatch, detect_qrs, match_beats
 from somyk.protocol import (
     BLE_AUTH_VERSION,
     BLE_VERSION,
@@ -54,15 +69,19 @@ from somyk.transport import (
     run_udp_loopback,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "ALL_SCENARIOS",
     "BLE_AUTH_VERSION",
     "BLE_VERSION",
     "BLEFrame",
+    "BaselineWanderTracker",
+    "BeatMatch",
     "CRYPTO_SCENARIOS",
     "ClinicalImpactReport",
+    "DetectionEvaluation",
+    "FaultSpan",
     "FuzzConfig",
     "FuzzResult",
     "GENESIS_HASH",
@@ -71,8 +90,11 @@ __all__ = [
     "GuardFlag",
     "GuardMetrics",
     "InjectionEvent",
+    "MaskAgreement",
     "PROTOCOL_SCENARIOS",
+    "PowerlineTracker",
     "ProtocolError",
+    "RPeakImpactReport",
     "SCHEMA_VERSION",
     "SIGNAL_SCENARIOS",
     "Sample",
@@ -82,19 +104,27 @@ __all__ = [
     "UDPGatewayReceiver",
     "build_audit_chain",
     "build_audit_report",
+    "clean_region_summary",
+    "compute_fault_spans",
+    "detect_qrs",
     "detect_r_peaks",
     "estimate_hr_segments",
     "evaluate_clinical_impact",
+    "evaluate_detection",
+    "evaluate_rpeak_impact",
     "fuzz_stream",
     "load_csv_samples",
     "load_edf_samples",
     "load_samples",
+    "mask_agreement",
+    "match_beats",
     "pack_ble_frame",
     "render_markdown_report",
     "resolve_scenarios",
     "run_udp_loopback",
     "samples_to_ble_frames",
     "samples_to_csv_lines",
+    "scenario_metrics",
     "sha256_bytes",
     "unpack_ble_frame",
     "verify_audit_report",

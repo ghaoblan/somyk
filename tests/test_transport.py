@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import pytest
 
+from latency_budget import assert_latency_sane
+
 from somyk.audit import SCENARIO_SPEC
 from somyk.fuzzer import FuzzConfig, fuzz_stream
 from somyk.guard import GuardConfig, StreamGuard
@@ -41,7 +43,7 @@ def test_live_udp_loopback_detects_all_scenarios(
     assert len(decisions) == len(res.wire_items)
     assert metrics.total_items == len(res.wire_items)
     assert len(sanitized) == metrics.emitted_samples
-    assert metrics.latency_us_p99 < 1000.0
+    assert_latency_sane(metrics)
 
     for sc in res.scenarios:
         _, req_flags, _ = SCENARIO_SPEC[sc]

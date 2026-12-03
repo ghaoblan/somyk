@@ -1,6 +1,7 @@
 """Real-time streaming sanitizer, integrity verifier, and microsecond latency profiler."""
 from __future__ import annotations
 
+import bisect
 import csv
 import hashlib
 import math
@@ -66,23 +67,111 @@ class GuardConfig:
     powerline_freqs_hz: tuple[float, ...] = (50.0, 60.0)
     powerline_block_size: int = 180
     powerline_step: int = 45
-    powerline_ratio_threshold: float = 0.25
+    powerline_ratio_threshold: float = 0.05
+    # Selected by benchmarks/run_physionet_benchmark.py --suites tune (100-series records):
+    # an absolute amplitude gate removes v0.2's alarms on 7-16 uV mains residue in quiet
+    # segments, which in turn allows a far lower energy-ratio threshold (higher recall).
+    powerline_min_amplitude_mV: float = 0.04
+    powerline_persistence: int = 1
     baseline_window_samples: int = 180
     baseline_wander_threshold_mV: float = 0.35
     max_abs_baseline_mV: float = 1.0
     auth_key: bytes | None = None
+    # Baseline-wander detector. "median_velocity" (default since v0.3): two-stage running
+    # median (QRS/PVC-robust baseline estimate) and a drift-velocity criterion
+    # |b(t) - b(t - lag)| > threshold. "legacy_mean": v0.2 behaviour (0.5 s running mean
+    # vs. the first window's mean, kept for comparison; high false-alarm rate on
+    # arrhythmic records, see benchmarks/BENCHMARK_REPORT.md).
+    baseline_mode: str = "median_velocity"
+    baseline_median1_s: float = 0.200
+    baseline_median2_s: float = 0.600
+    baseline_lag_s: float = 1.0
+    # Selected by benchmarks/run_physionet_benchmark.py --suites tune (records 108/203/208):
+    # lowest false-alarm rate with >= 95 % recall on 0.7 mV injected drift.
+    baseline_velocity_threshold_mV: float = 0.50
 
     @classmethod
-    def for_fs(cls, fs_hz: float, auth_key: bytes | None = None) -> "GuardConfig":
-        """Create a GuardConfig with time-window parameters scaled to fs_hz."""
-        return cls(
+    def for_fs(cls, fs_hz: float, auth_key: bytes | None = None, **overrides: object) -> "GuardConfig":
+        """Create a GuardConfig with time-window parameters scaled to fs_hz.
+
+        The window-replay memory is time-based (120 s of window digests) so replays of
+        data older than ~11 s are still caught at typical ECG rates (v0.2 kept a fixed
+        4096 digests regardless of ``fs_hz``).
+        """
+        params: dict[str, object] = dict(
             fs_hz=fs_hz,
             flatline_min_samples=max(20, int(round(0.10 * fs_hz))),
             powerline_block_size=max(64, int(round(0.50 * fs_hz))),
             powerline_step=max(16, int(round(0.125 * fs_hz))),
             baseline_window_samples=max(64, int(round(0.50 * fs_hz))),
+            replay_max_history=max(4096, int(round(120.0 * fs_hz))),
             auth_key=auth_key,
         )
+        params.update(overrides)
+        return cls(**params)  # type: ignore[arg-type]
+
+
+class _RunningMedian:
+    """Exact sliding-window median using a sorted list (O(w) memmove, w ~ 10^2)."""
+
+    __slots__ = ("_size", "_fifo", "_sorted")
+
+    def __init__(self, size: int) -> None:
+        self._size = max(1, size)
+        self._fifo: deque[float] = deque()
+        self._sorted: list[float] = []
+
+    def clear(self) -> None:
+        self._fifo.clear()
+        self._sorted.clear()
+
+    def push(self, v: float) -> float:
+        self._fifo.append(v)
+        bisect.insort(self._sorted, v)
+        if len(self._fifo) > self._size:
+            old = self._fifo.popleft()
+            del self._sorted[bisect.bisect_left(self._sorted, old)]
+        s = self._sorted
+        n = len(s)
+        mid = n // 2
+        return s[mid] if n % 2 else 0.5 * (s[mid - 1] + s[mid])
+
+
+class BaselineWanderTracker:
+    """Streaming QRS-robust baseline estimate and drift velocity.
+
+    Baseline ``b`` = running median (``median2_s``) of a running median (``median1_s``)
+    of the raw signal - the classic two-stage median baseline estimator, which rejects
+    QRS complexes (< 200 ms) and P/T waves. ``update`` returns the drift velocity
+    ``|b(t) - b(t - lag_s)|`` in mV once ``lag_s`` of history exists, else ``None``.
+    """
+
+    def __init__(self, fs_hz: float, median1_s: float = 0.2, median2_s: float = 0.6, lag_s: float = 1.0) -> None:
+        self._m1 = _RunningMedian(max(3, int(round(median1_s * fs_hz))) | 1)
+        self._m2 = _RunningMedian(max(3, int(round(median2_s * fs_hz))) | 1)
+        self._lag = max(1, int(round(lag_s * fs_hz)))
+        self._hist: deque[float] = deque(maxlen=self._lag + 1)
+        self._warmup = self._m1._size + self._m2._size
+        self._count = 0
+        self.baseline_mV: float | None = None
+
+    def clear(self) -> None:
+        self._m1.clear()
+        self._m2.clear()
+        self._hist.clear()
+        self._count = 0
+        self.baseline_mV = None
+
+    def update(self, v: float) -> float | None:
+        b = self._m2.push(self._m1.push(v))
+        self._count += 1
+        if self._count < self._warmup:
+            return None
+        self.baseline_mV = b
+        self._hist.append(b)
+        if len(self._hist) <= self._lag:
+            return None
+        return abs(b - self._hist[0])
 
 
 @dataclass(slots=True)
@@ -218,6 +307,63 @@ def _parse_csv_fields(raw_line: str) -> tuple[list[str] | None, str | None]:
     return fields, None
 
 
+class PowerlineTracker:
+    """Sliding-block Goertzel analysis of narrowband mains interference.
+
+    Every ``step`` samples (once ``block_size`` samples are buffered) ``update`` returns,
+    per configured frequency, ``(ratio, amplitude_mV)``: the fraction of the block's AC
+    energy in that Goertzel bin (1.0 for a pure tone) and the estimated sinusoid
+    amplitude ``2 * sqrt(|X|^2) / n``. Between evaluations it returns ``None``.
+    Frequencies at or above Nyquist are ignored.
+    """
+
+    def __init__(
+        self,
+        fs_hz: float,
+        freqs_hz: Sequence[float] = (50.0, 60.0),
+        block_size: int = 180,
+        step: int = 45,
+    ) -> None:
+        self._coeffs = tuple(
+            2.0 * math.cos(2.0 * math.pi * f / fs_hz) for f in freqs_hz if 0.0 < f < fs_hz / 2.0
+        )
+        self._block = max(8, block_size)
+        self._step = max(1, step)
+        self._buf: deque[float] = deque(maxlen=self._block)
+        self._since = 0
+
+    @property
+    def full(self) -> bool:
+        return len(self._buf) == self._block
+
+    def clear(self) -> None:
+        self._buf.clear()
+        self._since = 0
+
+    def update(self, v: float) -> tuple[tuple[float, float], ...] | None:
+        self._buf.append(v)
+        self._since += 1
+        if len(self._buf) < self._block or self._since < self._step:
+            return None
+        self._since = 0
+        buf = self._buf
+        n = len(buf)
+        mean = sum(buf) / n
+        ac = [x - mean for x in buf]
+        ac_energy = sum(a * a for a in ac)
+        out: list[tuple[float, float]] = []
+        for coeff in self._coeffs:
+            s1 = s2 = 0.0
+            for a in ac:
+                s0 = a + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            mag2 = max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
+            ratio = (2.0 * mag2 / n) / ac_energy if ac_energy >= 1e-9 else 0.0
+            out.append((ratio, 2.0 * math.sqrt(mag2) / n))
+        return tuple(out)
+
+
 class StreamGuard:
     """Stateful real-time verifier for CSV rows and binary BLE ECG frames."""
 
@@ -241,17 +387,26 @@ class StreamGuard:
         self._replay_seen: dict[bytes, int] = {}
         self._replay_fifo: deque[bytes] = deque()
 
-        self._pwr_buf: deque[float] = deque(maxlen=self.cfg.powerline_block_size)
-        self._pwr_since_check = 0
-        self._pwr_flagged = False
-        self._goertzel_coeffs: tuple[tuple[float, float], ...] = tuple(
-            (freq, 2.0 * math.cos(2.0 * math.pi * freq / self.cfg.fs_hz))
-            for freq in self.cfg.powerline_freqs_hz
+        self._pl = PowerlineTracker(
+            self.cfg.fs_hz,
+            freqs_hz=self.cfg.powerline_freqs_hz,
+            block_size=self.cfg.powerline_block_size,
+            step=self.cfg.powerline_step,
         )
+        self._pwr_hits = 0
+        self._pwr_flagged = False
 
         self._baseline_q: deque[float] = deque(maxlen=self.cfg.baseline_window_samples)
         self._baseline_sum = 0.0
         self._baseline_ref: float | None = None
+        if self.cfg.baseline_mode not in ("median_velocity", "legacy_mean"):
+            raise ValueError(f"Unknown baseline_mode {self.cfg.baseline_mode!r}")
+        self._bw = BaselineWanderTracker(
+            self.cfg.fs_hz,
+            median1_s=self.cfg.baseline_median1_s,
+            median2_s=self.cfg.baseline_median2_s,
+            lag_s=self.cfg.baseline_lag_s,
+        )
 
         # Metrics & latency tracking
         self._accepted_items = 0
@@ -267,34 +422,12 @@ class StreamGuard:
         self._flat_run = 0
         self._prev_sample_v = None
         self._replay_q.clear()
-        self._pwr_buf.clear()
-        self._pwr_since_check = 0
+        self._pl.clear()
+        self._pwr_hits = 0
         self._pwr_flagged = False
         self._baseline_q.clear()
         self._baseline_sum = 0.0
-
-    def _goertzel_ratio(self, freq_coeff: float) -> float:
-        """Compute narrowband energy ratio in [0, 1] using Goertzel over _pwr_buf."""
-        buf = self._pwr_buf
-        n = len(buf)
-        if n == 0:
-            return 0.0
-        mean = sum(buf) / n
-        s1 = 0.0
-        s2 = 0.0
-        ac_energy = 0.0
-        for x in buf:
-            ac = x - mean
-            ac_energy += ac * ac
-            s0 = ac + freq_coeff * s1 - s2
-            s2 = s1
-            s1 = s0
-        if ac_energy < 1e-9:
-            return 0.0
-        mag2 = (s1 * s1) + (s2 * s2) - (freq_coeff * s1 * s2)
-        if mag2 < 0.0:
-            return 0.0
-        return (2.0 * mag2 / n) / ac_energy
+        self._bw.clear()
 
     def _inspect_sample(self, v: float) -> tuple[bool, list[str]]:
         """Evaluate bounds, lead-off, window replay, powerline hum, and baseline drift."""
@@ -361,21 +494,29 @@ class StreamGuard:
                         self._replay_seen.pop(oldest, None)
 
         # 5. Narrowband 50/60 Hz powerline interference via Goertzel (latched between steps)
-        self._pwr_buf.append(v)
-        self._pwr_since_check += 1
-        if len(self._pwr_buf) == cfg.powerline_block_size:
-            if self._pwr_since_check >= cfg.powerline_step:
-                self._pwr_since_check = 0
-                self._pwr_flagged = any(
-                    self._goertzel_ratio(coeff) > cfg.powerline_ratio_threshold
-                    for _, coeff in self._goertzel_coeffs
+        res = self._pl.update(v)
+        if self._pl.full:
+            if res is not None:
+                hit = any(
+                    ratio > cfg.powerline_ratio_threshold and amp >= cfg.powerline_min_amplitude_mV
+                    for ratio, amp in res
                 )
+                self._pwr_hits = self._pwr_hits + 1 if hit else 0
+                self._pwr_flagged = self._pwr_hits >= cfg.powerline_persistence
             if self._pwr_flagged:
                 flags.append(GuardFlag.POWERLINE_INTERFERENCE.value)
         else:
+            self._pwr_hits = 0
             self._pwr_flagged = False
 
-        # 6. Sub-1 Hz baseline wander via O(1) running mean
+        # 6. Sub-1 Hz baseline wander
+        if cfg.baseline_mode == "median_velocity":
+            vel = self._bw.update(v)
+            if vel is not None and vel > cfg.baseline_velocity_threshold_mV:
+                flags.append(GuardFlag.BASELINE_WANDER.value)
+            return accepted, flags
+
+        # legacy_mean: O(1) running mean vs first-window reference (v0.2 behaviour)
         if len(self._baseline_q) == cfg.baseline_window_samples:
             self._baseline_sum -= self._baseline_q[0]
         self._baseline_q.append(v)

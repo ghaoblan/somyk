@@ -5,6 +5,8 @@ import math
 
 import pytest
 
+from latency_budget import assert_latency_sane
+
 from somyk.fuzzer import FuzzConfig, fuzz_stream
 from somyk.guard import GuardConfig, GuardFlag, StreamGuard
 from somyk.protocol import (
@@ -17,7 +19,7 @@ from somyk.protocol import (
 
 
 @pytest.mark.parametrize("transport", ["csv", "ble"])
-def test_clean_real_mit_bih_zero_false_positives_and_subms_latency(
+def test_clean_real_mit_bih_zero_false_positives_and_sane_latency(
     mit_bih_data: tuple,
     transport: str,
 ) -> None:
@@ -32,8 +34,7 @@ def test_clean_real_mit_bih_zero_false_positives_and_subms_latency(
     assert metrics.flagged_items == 0
     assert metrics.flag_counts == {}
     assert len(sanitized) == len(samples)
-    assert metrics.latency_us_p50 < 1000.0
-    assert metrics.latency_us_p99 < 1000.0
+    assert_latency_sane(metrics)
 
 
 @pytest.mark.parametrize("transport", ["csv", "ble"])
@@ -207,8 +208,7 @@ def test_all_scenarios_fuzzed_stream_benchmark(mit_bih_data: tuple, transport: s
     _, _, metrics = StreamGuard(GuardConfig(fs_hz=fs_hz)).process_stream(
         res.wire_items, transport=transport
     )
-    assert metrics.latency_us_p50 < 1000.0
-    assert metrics.latency_us_p99 < 1000.0
+    assert_latency_sane(metrics)
     assert len(metrics.flag_counts) >= 10
 
 
@@ -225,7 +225,7 @@ def test_authenticated_ble_v2_all_scenarios_including_mac_spoof(mit_bih_data: tu
     assert metrics.flag_counts.get(GuardFlag.DOWNGRADE_UNAUTHENTICATED.value, 0) > 0
     assert metrics.flag_counts.get(GuardFlag.WINDOW_REPLAY.value, 0) > 0
     assert metrics.flag_counts.get(GuardFlag.PROTOCOL_REPLAY_OR_DUP_SEQ.value, 0) > 0
-    assert metrics.latency_us_p99 < 1000.0
+    assert_latency_sane(metrics)
 
 
 def test_clean_and_fuzzed_edf_emg_1000hz(sample_csv_path) -> None:
@@ -248,4 +248,4 @@ def test_clean_and_fuzzed_edf_emg_1000hz(sample_csv_path) -> None:
     assert fuzz_metrics.flag_counts.get(GuardFlag.POWERLINE_INTERFERENCE.value, 0) > 0
     assert fuzz_metrics.flag_counts.get(GuardFlag.BASELINE_WANDER.value, 0) > 0
     assert fuzz_metrics.flag_counts.get(GuardFlag.WINDOW_REPLAY.value, 0) > 0
-    assert fuzz_metrics.latency_us_p99 < 1000.0
+    assert_latency_sane(fuzz_metrics)

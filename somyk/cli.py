@@ -165,6 +165,8 @@ def _print_and_save_summary(
         sanitized_samples=sanitized,
         metrics=metrics,
         clinical_impact=clinical_dict,
+        fault_spans=fuzz_res.fault_spans,
+        samples_per_frame=fuzz_res.samples_per_frame,
     )
     json_path, md_path = write_audit_artifacts(report, args.out_dir)
 
@@ -190,10 +192,13 @@ def _print_and_save_summary(
         f"P99={metrics.latency_us_p99:.2f}, max={metrics.latency_us_max:.2f}"
     )
     print("")
-    print(f"--- Scenario Matrix ({detected_cnt}/{len(scenarios)} DETECTED) ---")
+    print(f"--- Event-Level Scenario Matrix ({detected_cnt}/{len(scenarios)} DETECTED) ---")
     for row in scenarios:
-        obs = ", ".join(f"{k}={v}" for k, v in row["observed_counts"].items())
-        print(f"  [{row['status']:8s}] {row['scenario']:24s} ({row['standard_ref']}) -> {obs}")
+        lat = "n/a" if row["latency_ms_p50"] is None else f"{row['latency_ms_p50']:.1f} ms"
+        print(
+            f"  [{row['status']:8s}] {row['scenario']:24s} TP={row['tp']} FP={row['fp']} FN={row['fn']} "
+            f"P={row['precision']} R={row['recall']} F1={row['f1']} latency_p50={lat} ({row['standard_ref']})"
+        )
 
     if clinical_obj is not None:
         print("")

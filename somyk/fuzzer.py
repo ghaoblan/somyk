@@ -5,7 +5,7 @@ import math
 import random
 import struct
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Sequence
 
 from somyk.protocol import (
@@ -47,7 +47,13 @@ KNOWN_SCENARIOS: tuple[str, ...] = ALL_SCENARIOS + CRYPTO_SCENARIOS
 
 @dataclass(frozen=True, slots=True)
 class InjectionEvent:
-    """Ground-truth manifest record describing one injected fault or attack."""
+    """Ground-truth manifest record describing one injected fault or attack.
+
+    Index spaces: ``layer == "signal"`` events index *clean samples* (``[start, end)``
+    into the input sample list); all other events index the *final* fuzzed
+    ``wire_items`` list (CSV rows or BLE frames). ``packet_drop_burst`` is an empty
+    span (``start == end``) located at the first surviving item after the gap.
+    """
 
     scenario: str
     layer: str
@@ -64,6 +70,41 @@ class InjectionEvent:
             "end_index": self.end_index,
             "count": self.count,
             "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FaultSpan:
+    """Exact ground-truth interval of one injected fault/attack in *clean-sample* time.
+
+    ``[start_sample, end_sample)`` indexes the clean input sample stream and
+    ``[start_time_s, end_time_s)`` is the matching time interval. Protocol faults that
+    *insert* wire items occupy no clean samples, so they are zero-length spans located
+    at the insertion point; ``packet_drop_burst`` spans the dropped samples.
+    ``[wire_start, wire_end)`` locates the same fault in the final fuzzed ``wire_items``
+    (``wire_end == wire_start + 1`` for packet drops: the first post-gap item, where the
+    gap becomes observable).
+    """
+
+    scenario: str
+    start_sample: int
+    end_sample: int
+    start_time_s: float
+    end_time_s: float
+    layer: str = "signal"
+    wire_start: int = 0
+    wire_end: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "scenario": self.scenario,
+            "layer": self.layer,
+            "start_sample": self.start_sample,
+            "end_sample": self.end_sample,
+            "start_time_s": round(self.start_time_s, 6),
+            "end_time_s": round(self.end_time_s, 6),
+            "wire_start": self.wire_start,
+            "wire_end": self.wire_end,
         }
 
 
@@ -91,6 +132,89 @@ class FuzzResult:
     wire_items: list[str] | list[bytes]
     mutated_sha256: str
     events: list[InjectionEvent]
+    fault_spans: list[FaultSpan] = field(default_factory=list)
+    samples_per_frame: int = 1
+
+
+def wire_to_unit_map(n_wire: int, wire_events: Sequence[InjectionEvent]) -> list[int]:
+    """Map each final wire index to its clean unit index (sample for CSV, frame for BLE).
+
+    Injected items map to ``-1``; packet-drop gaps advance the unit counter by the
+    number of dropped items. ``wire_events`` are the non-signal manifest events.
+    """
+    injected: set[int] = set()
+    gaps: dict[int, int] = {}
+    for ev in wire_events:
+        if ev.layer == "signal":
+            continue
+        if ev.scenario == "packet_drop_burst":
+            gaps[ev.start_index] = gaps.get(ev.start_index, 0) + ev.count
+        else:
+            injected.update(range(ev.start_index, ev.end_index))
+
+    units: list[int] = []
+    unit = 0
+    for w in range(n_wire):
+        unit += gaps.get(w, 0)
+        if w in injected:
+            units.append(-1)
+        else:
+            units.append(unit)
+            unit += 1
+    return units
+
+
+def compute_fault_spans(
+    events: Sequence[InjectionEvent],
+    n_wire: int,
+    transport: str,
+    fs_hz: float,
+    samples_per_frame: int = 10,
+    t0_s: float = 0.0,
+) -> list[FaultSpan]:
+    """Translate a manifest into exact sample/time/wire ground-truth intervals."""
+    spf = samples_per_frame if transport == "ble" else 1
+    units = wire_to_unit_map(n_wire, events)
+
+    def _t(sample: int) -> float:
+        return t0_s + sample / fs_hz
+
+    def _first_wire_at_or_after(unit: int) -> int:
+        for w, u in enumerate(units):
+            if u >= unit:
+                return w
+        return n_wire
+
+    def _next_clean_unit(w: int) -> int:
+        for j in range(w, n_wire):
+            if units[j] >= 0:
+                return units[j]
+        last = max((u for u in units if u >= 0), default=-1)
+        return last + 1
+
+    spans: list[FaultSpan] = []
+    for ev in events:
+        if ev.layer == "signal":
+            u0, u1 = ev.start_index // spf, -(-ev.end_index // spf)
+            ws = _first_wire_at_or_after(u0)
+            we = _first_wire_at_or_after(u1)
+            spans.append(
+                FaultSpan(ev.scenario, ev.start_index, ev.end_index, _t(ev.start_index),
+                          _t(ev.end_index), ev.layer, ws, we)
+            )
+        elif ev.scenario == "packet_drop_burst":
+            after = _next_clean_unit(ev.start_index) * spf
+            before = after - ev.count * spf
+            spans.append(
+                FaultSpan(ev.scenario, before, after, _t(before), _t(after), ev.layer,
+                          ev.start_index, min(n_wire, ev.start_index + 1))
+            )
+        else:
+            at = _next_clean_unit(ev.end_index) * spf
+            spans.append(
+                FaultSpan(ev.scenario, at, at, _t(at), _t(at), ev.layer, ev.start_index, ev.end_index)
+            )
+    return spans
 
 
 def resolve_scenarios(
@@ -364,8 +488,13 @@ def _apply_protocol_layer(
         prev_w = adj
 
     events: list[InjectionEvent] = []
+    # (anchor wire index, net item-count delta) per applied action, used afterwards to
+    # translate each event's indices into final post-mutation wire coordinates.
+    applied: list[tuple[int, int]] = []
     # Apply from highest wire index down to lowest so lower indices stay invariant.
     for wire_idx, action in reversed(spaced):
+        n_before = len(wire_items)
+        n_events_before = len(events)
         if action == "dup_seq":
             donor_wire = max(1, min(wire_idx - 2, (replay_donor_sample_idx or 0) if transport == "csv" else ((replay_donor_sample_idx or 0) // spf)))
             dup_item = wire_items[donor_wire]
@@ -617,16 +746,36 @@ def _apply_protocol_layer(
             drop_start = wire_idx + (rng.randint(0, min(5, jitter_max)) if jitter_max > 0 else 0)
             drop_end = drop_start + drop_count
             del wire_items[drop_start:drop_end]
+            # After deletion the gap sits *before* wire[drop_start]; record it as an
+            # empty span so the manifest points at the first surviving post-gap item.
             events.append(
                 InjectionEvent(
                     scenario=action,
                     layer="protocol",
                     start_index=drop_start,
-                    end_index=drop_end,
+                    end_index=drop_start,
                     count=drop_count,
-                    detail=f"dropped {drop_count} consecutive {transport.upper()} items",
+                    detail=(
+                        f"dropped {drop_count} consecutive {transport.upper()} items "
+                        f"immediately before wire[{drop_start}]"
+                    ),
                 )
             )
+
+        if len(events) > n_events_before:
+            applied.append((wire_idx, len(wire_items) - n_before))
+
+    # Each event was recorded before lower-index actions were applied, so shift it by
+    # the net number of items inserted/deleted at strictly lower anchor indices.
+    if events:
+        anchors = [anchor for anchor, _ in applied]
+        shifted: list[InjectionEvent] = []
+        for ev, anchor in zip(events, anchors):
+            shift = sum(delta for other, delta in applied if other < anchor)
+            shifted.append(
+                replace(ev, start_index=ev.start_index + shift, end_index=ev.end_index + shift)
+            )
+        events = shifted
 
     events.reverse()
     return events
@@ -693,6 +842,8 @@ def fuzz_stream(
     else:
         serialized = serialize_ble_stream(wire_items)  # type: ignore[arg-type]
 
+    events = [*signal_events, *proto_events]
+    spf = cfg.ble_samples_per_frame if cfg.transport == "ble" else 1
     return FuzzResult(
         transport=cfg.transport,
         seed=cfg.seed,
@@ -700,5 +851,14 @@ def fuzz_stream(
         fs_hz=effective_fs,
         wire_items=wire_items,
         mutated_sha256=sha256_bytes(serialized),
-        events=[*signal_events, *proto_events],
+        events=events,
+        fault_spans=compute_fault_spans(
+            events,
+            n_wire=len(wire_items),
+            transport=cfg.transport,
+            fs_hz=effective_fs,
+            samples_per_frame=spf,
+            t0_s=samples[0].time_s,
+        ),
+        samples_per_frame=spf,
     )

@@ -7,6 +7,7 @@ from typing import Sequence
 
 from somyk.guard import GuardDecision
 from somyk.protocol import Sample, unpack_ble_frame
+from somyk.qrs import BeatMatch, detect_qrs, match_beats
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +45,17 @@ class ClinicalImpactReport:
 
 
 def detect_r_peaks(values: Sequence[float], fs_hz: float) -> list[int]:
-    """Detect QRS R-peak indices via pure-Python Pan-Tompkins-style DSP."""
+    """Detect QRS R-peak indices with the pure-stdlib Pan-Tompkins detector.
+
+    Thin wrapper around :func:`somyk.qrs.detect_qrs` (5-15 Hz band-pass, derivative,
+    squaring, 150 ms MWI, adaptive thresholds with search-back). Validated in
+    ``benchmarks/BENCHMARK_REPORT.md`` against all 48 MIT-BIH records.
+    """
+    return detect_qrs(values, fs_hz)
+
+
+def _legacy_detect_r_peaks(values: Sequence[float], fs_hz: float) -> list[int]:
+    """Original v0.2 percentile-threshold detector (kept for reference only)."""
     n = len(values)
     min_len = max(16, int(round(0.6 * fs_hz)))
     if n < min_len or fs_hz <= 0.0:
@@ -233,4 +244,233 @@ def evaluate_clinical_impact(
         guarded_hr_error_bpm=grd_err,
         hr_error_reduction_bpm=max(0.0, unp_err - grd_err),
         corrupt_items_blocked=corrupt_blocked,
+    )
+
+
+# ---------------------------------------------------------------------------
+# R-peak Sensitivity / PPV against reference annotations (clean vs fuzzed vs guarded)
+# ---------------------------------------------------------------------------
+
+GUARD_POLICIES: tuple[str, ...] = ("guarded", "guarded_strict")
+
+
+@dataclass(frozen=True, slots=True)
+class RPeakStateResult:
+    """Beat detection quality and data retention for one pipeline state."""
+
+    state: str
+    match: BeatMatch
+    samples_available: int
+    sample_retention: float
+    beats_covered: int
+    beat_retention: float
+    hr_bpm: float
+    hr_error_bpm: float
+
+    @property
+    def beat_errors(self) -> int:
+        return self.match.fn + self.match.fp
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "state": self.state,
+            **self.match.to_dict(),
+            "beat_errors": self.beat_errors,
+            "samples_available": self.samples_available,
+            "sample_retention": round(self.sample_retention, 4),
+            "beats_covered": self.beats_covered,
+            "beat_retention": round(self.beat_retention, 4),
+            "hr_bpm": round(self.hr_bpm, 2),
+            "hr_error_bpm": round(self.hr_error_bpm, 2),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RPeakImpactReport:
+    """Clean / fuzzed-unguarded / fuzzed+guarded R-peak Se & PPV comparison.
+
+    ``guarded`` keeps every sample StreamGuard *accepted* (flagged-but-accepted samples
+    such as powerline hum or baseline drift pass through); ``guarded_strict`` also
+    quarantines flagged samples. Retention fields expose how much signal each policy
+    gives up to obtain its error reduction.
+    """
+
+    ref_beats: int
+    ref_hr_bpm: float
+    tolerance_s: float
+    eval_start_s: float
+    eval_end_s: float
+    states: dict[str, RPeakStateResult]
+
+    def error_reduction(self, policy: str = "guarded") -> dict[str, float]:
+        unp = self.states["fuzzed_unguarded"]
+        grd = self.states[policy]
+        return {
+            "beat_errors": float(unp.beat_errors - grd.beat_errors),
+            "hr_error_bpm": round(unp.hr_error_bpm - grd.hr_error_bpm, 3),
+        }
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ref_beats": self.ref_beats,
+            "ref_hr_bpm": round(self.ref_hr_bpm, 2),
+            "tolerance_s": self.tolerance_s,
+            "eval_window_s": [round(self.eval_start_s, 4), round(self.eval_end_s, 4)],
+            "states": {k: v.to_dict() for k, v in self.states.items()},
+            "error_reduction": {p: self.error_reduction(p) for p in GUARD_POLICIES if p in self.states},
+        }
+
+
+def _naive_consume_wire_timed(
+    wire_items: Sequence[str] | Sequence[bytes],
+    transport: str,
+    fs_hz: float,
+    auth_key: bytes | None = None,
+) -> tuple[list[float], list[float]]:
+    """Naive consumer: keep every finite value and the timestamp the wire claims for it."""
+    vals: list[float] = []
+    times: list[float] = []
+    if transport == "csv":
+        for item in wire_items:
+            parts = str(item).split(",")
+            if len(parts) < 3:
+                continue
+            try:
+                v = float(parts[2])
+            except ValueError:
+                continue
+            if not math.isfinite(v):
+                continue
+            try:
+                t = float(parts[1])
+            except ValueError:
+                t = float("nan")
+            vals.append(v)
+            times.append(t)
+    else:
+        for item in wire_items:
+            try:
+                frame = unpack_ble_frame(bytes(item), auth_key=auth_key)  # type: ignore[arg-type]
+            except Exception:
+                continue
+            for k, v in enumerate(frame.samples):
+                if math.isfinite(v):
+                    vals.append(v)
+                    times.append(frame.time_s + k / fs_hz)
+    return vals, times
+
+
+def _segments(samples: Sequence[Sample], fs_hz: float) -> list[list[Sample]]:
+    if not samples:
+        return []
+    max_gap_s = 2.5 / fs_hz
+    segs: list[list[Sample]] = [[samples[0]]]
+    for s in samples[1:]:
+        dt = s.time_s - segs[-1][-1].time_s
+        if 0.0 < dt <= max_gap_s:
+            segs[-1].append(s)
+        else:
+            segs.append([s])
+    return segs
+
+
+def _detect_on_segments(samples: Sequence[Sample], fs_hz: float, min_segment_s: float) -> list[list[float]]:
+    """Run the detector on each contiguous segment; return detection times per segment."""
+    out: list[list[float]] = []
+    for seg in _segments(samples, fs_hz):
+        if len(seg) < int(min_segment_s * fs_hz):
+            continue
+        peaks = detect_qrs([s.ecg_mV for s in seg], fs_hz)
+        out.append([seg[p].time_s for p in peaks])
+    return out
+
+
+def _hr_from_runs(runs: Sequence[Sequence[float]], min_rr_s: float = 0.25, max_rr_s: float = 2.0) -> float:
+    rr = [
+        b - a
+        for run in runs
+        for a, b in zip(run, run[1:])
+        if math.isfinite(a) and math.isfinite(b) and min_rr_s <= (b - a) <= max_rr_s
+    ]
+    return 60.0 * len(rr) / sum(rr) if rr else 0.0
+
+
+def evaluate_rpeak_impact(
+    clean_samples: Sequence[Sample],
+    wire_items: Sequence[str] | Sequence[bytes],
+    decisions: Sequence[GuardDecision],
+    transport: str,
+    fs_hz: float,
+    ref_beat_times_s: Sequence[float],
+    *,
+    auth_key: bytes | None = None,
+    tol_s: float = 0.150,
+    margin_s: float = 0.5,
+    min_segment_s: float = 1.0,
+) -> RPeakImpactReport:
+    """R-peak Se/PPV (+/-``tol_s``) vs reference beats for clean, fuzzed and guarded data.
+
+    Only reference beats and detections inside ``[t0 + margin_s, t_end - margin_s)``
+    are scored, identically for every state.
+    """
+    if not clean_samples:
+        raise ValueError("clean_samples must not be empty")
+    t0 = clean_samples[0].time_s
+    n_clean = len(clean_samples)
+    lo, hi = t0 + margin_s, clean_samples[-1].time_s - margin_s
+
+    def _in(t: float) -> bool:
+        return math.isfinite(t) and lo <= t < hi
+
+    def _idx(t: float) -> int:
+        return int(round((t - t0) * fs_hz))
+
+    lo_i, hi_i = max(0, _idx(lo)), min(n_clean, _idx(hi))
+    window_n = max(1, hi_i - lo_i)
+    ref = [t for t in ref_beat_times_s if _in(t)]
+    ref_hr = _hr_from_runs([ref])
+
+    def _state(name: str, runs: list[list[float]], avail_times: Sequence[float]) -> RPeakStateResult:
+        det = [t for run in runs for t in run if _in(t) or not math.isfinite(t)]
+        avail = {i for i in (_idx(t) for t in avail_times if math.isfinite(t)) if lo_i <= i < hi_i}
+        covered = sum(1 for t in ref if _idx(t) in avail)
+        hr = _hr_from_runs([[t for t in run if _in(t)] for run in runs])
+        return RPeakStateResult(
+            state=name,
+            match=match_beats(ref, det, tol_s),
+            samples_available=len(avail),
+            sample_retention=len(avail) / window_n,
+            beats_covered=covered,
+            beat_retention=covered / len(ref) if ref else 1.0,
+            hr_bpm=hr,
+            hr_error_bpm=abs(hr - ref_hr) if hr > 0.0 else ref_hr,
+        )
+
+    states: dict[str, RPeakStateResult] = {}
+    clean_peaks = detect_qrs([s.ecg_mV for s in clean_samples], fs_hz)
+    states["clean"] = _state(
+        "clean", [[clean_samples[p].time_s for p in clean_peaks]], [s.time_s for s in clean_samples]
+    )
+
+    vals, times = _naive_consume_wire_timed(wire_items, transport, fs_hz, auth_key)
+    unp_peaks = detect_qrs(vals, fs_hz)
+    states["fuzzed_unguarded"] = _state("fuzzed_unguarded", [[times[p] for p in unp_peaks]], times)
+
+    accepted: list[Sample] = []
+    strict: list[Sample] = []
+    for dec in decisions:
+        if dec.accepted:
+            accepted.extend(dec.samples)
+            if not dec.flags:
+                strict.extend(dec.samples)
+    for name, kept in (("guarded", accepted), ("guarded_strict", strict)):
+        states[name] = _state(name, _detect_on_segments(kept, fs_hz, min_segment_s), [s.time_s for s in kept])
+
+    return RPeakImpactReport(
+        ref_beats=len(ref),
+        ref_hr_bpm=ref_hr,
+        tolerance_s=tol_s,
+        eval_start_s=lo,
+        eval_end_s=hi,
+        states=states,
     )

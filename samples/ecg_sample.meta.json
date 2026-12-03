@@ -3,5 +3,9 @@
   "fs": 360.0,
   "seconds": 8.0,
   "samples": 2880,
-  "file": "ecg_sample.csv"
+  "file": "ecg_sample.csv",
+  "license": "ODC-By-1.0",
+  "license_url": "https://opendatacommons.org/licenses/by/1-0/",
+  "doi": "10.13026/C2F305",
+  "citation": "Moody GB, Mark RG. The impact of the MIT-BIH Arrhythmia Database. IEEE Eng in Med and Biol 20(3):45-50 (2001); Goldberger AL et al. Circulation 101(23):e215-e220 (2000)."
 }

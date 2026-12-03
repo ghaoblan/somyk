@@ -6,12 +6,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from somyk.fuzzer import InjectionEvent
+from somyk.evaluation import DetectionEvaluation, clean_region_summary, evaluate_detection, scenario_metrics
+from somyk.fuzzer import FaultSpan, InjectionEvent, compute_fault_spans
 from somyk.guard import GuardDecision, GuardFlag, GuardMetrics
 from somyk.protocol import Sample, samples_to_csv_lines, serialize_csv_stream, sha256_bytes
 
 GENESIS_HASH = "0" * 64
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "1.2.0"
 
 # Scenario -> (layer, required_guard_flags, regulatory_reference)
 SCENARIO_SPEC: dict[str, tuple[str, tuple[str, ...], str]] = {
@@ -124,21 +125,46 @@ def build_audit_chain(
 def _build_scenario_verification(
     scenarios: Sequence[str],
     flag_counts: dict[str, int],
+    evaluation: DetectionEvaluation,
 ) -> list[dict[str, Any]]:
-    """Evaluate per-scenario detection status against observed guard flags."""
+    """Evaluate per-scenario detection strictly against ground-truth fault spans.
+
+    ``status`` is ``DETECTED`` only if every injected span of the scenario was flagged
+    with an expected flag inside its own interval (``PARTIAL`` if some were,
+    ``MISSED`` if none). ``observed_counts`` keeps the legacy stream-global flag counts
+    for reference only.
+    """
+    metrics = scenario_metrics([evaluation], scenarios)
     rows: list[dict[str, Any]] = []
     for sc in scenarios:
         layer, required_flags, standard = SCENARIO_SPEC.get(sc, ("unknown", (), "N/A"))
         observed = {flag: flag_counts.get(flag, 0) for flag in required_flags}
-        detected = bool(required_flags) and all(count > 0 for count in observed.values())
+        m = metrics[sc]
+        tp, fn = int(m["tp"]), int(m["fn"])  # type: ignore[arg-type]
+        if tp > 0 and fn == 0:
+            status = "DETECTED"
+        elif tp > 0:
+            status = "PARTIAL"
+        else:
+            status = "MISSED"
         rows.append(
             {
                 "scenario": sc,
                 "layer": layer,
                 "required_flags": list(required_flags),
                 "observed_counts": observed,
-                "status": "DETECTED" if detected else "MISSED",
+                "status": status,
                 "standard_ref": standard,
+                "spans": m["spans"],
+                "tp": m["tp"],
+                "fp": m["fp"],
+                "fn": m["fn"],
+                "precision": m["precision"],
+                "recall": m["recall"],
+                "f1": m["f1"],
+                "latency_samples_p50": m["latency_samples_p50"],
+                "latency_samples_max": m["latency_samples_max"],
+                "latency_ms_p50": m["latency_ms_p50"],
             }
         )
     return rows
@@ -160,8 +186,32 @@ def build_audit_report(
     metrics: GuardMetrics,
     include_all_decisions: bool = False,
     clinical_impact: dict[str, Any] | None = None,
+    fault_spans: Sequence[FaultSpan] | None = None,
+    samples_per_frame: int = 10,
+    tolerance_s: float = 1.0,
 ) -> dict[str, Any]:
-    """Assemble and cryptographically seal a full Somyk verification audit report."""
+    """Assemble and cryptographically seal a full Somyk verification audit report.
+
+    Scenario verification is scored per ground-truth fault span (see
+    :mod:`somyk.evaluation`). If ``fault_spans`` is omitted they are derived from
+    ``events`` and the wire stream length (``len(decisions)``).
+    """
+    if fault_spans is None:
+        fault_spans = compute_fault_spans(
+            events,
+            n_wire=len(decisions),
+            transport=transport,
+            fs_hz=fs_hz,
+            samples_per_frame=samples_per_frame,
+        )
+    evaluation = evaluate_detection(
+        fault_spans,
+        decisions,
+        fs_hz=fs_hz,
+        transport=transport,
+        samples_per_frame=samples_per_frame,
+        tolerance_s=tolerance_s,
+    )
     sanitized_bytes = (
         serialize_csv_stream(samples_to_csv_lines(sanitized_samples))
         if sanitized_samples
@@ -176,7 +226,8 @@ def build_audit_report(
     guard_flags_sha256 = sha256_bytes(canonical_json_bytes(flag_records))
 
     metrics_dict = metrics.to_dict()
-    scenario_rows = _build_scenario_verification(scenarios, metrics.flag_counts)
+    scenario_rows = _build_scenario_verification(scenarios, metrics.flag_counts, evaluation)
+    clean_summary = clean_region_summary([evaluation])
 
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -199,6 +250,17 @@ def build_audit_report(
         },
         "metrics": metrics_dict,
         "scenario_verification": scenario_rows,
+        "event_evaluation": {
+            "method": (
+                "per-span TP/FN on expected flags within each ground-truth fault interval "
+                f"(signal spans +{tolerance_s:g} s tolerance); FP = alarm episodes of a "
+                "scenario's expected flags outside all fault spans"
+            ),
+            "tolerance_s": tolerance_s,
+            "clean_region": clean_summary,
+            "span_scores": [s.to_dict() for s in evaluation.spans],
+        },
+        "fault_spans": [sp.to_dict() for sp in fault_spans],
         "injection_manifest": [ev.to_dict() for ev in events],
         "audit_chain": audit_chain,
     }
@@ -332,18 +394,66 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"| Latency P50 / P95 / P99 (us) | {lat['p50']:.2f} / {lat['p95']:.2f} / {lat['p99']:.2f} |",
         f"| Latency Max (us) | {lat['max']:.2f} |",
         "",
-        "## Scenario Verification Matrix (FDA 524B / ISO 14971)",
+        "## Scenario Verification Matrix (event-level, FDA 524B / ISO 14971 mapping)",
         "",
-        "| Scenario | Layer | Required Flags | Observed | Standard | Status |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        "Each injected fault is scored inside its own ground-truth interval; FP counts alarm",
+        "episodes of the scenario's flags outside every fault span. Standard references are",
+        "indicative engineering mappings, not a regulatory determination.",
+        "",
+        "| Scenario | Layer | Required Flags | TP | FP | FN | Precision | Recall | F1 | Latency P50 (samples / ms) | Standard | Status |",
+        "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
     ]
+
+    def _fmt(v: Any) -> str:
+        return "n/a" if v is None else (f"{v:.3f}" if isinstance(v, float) else str(v))
 
     for row in scenarios:
         req = ", ".join(f"`{f}`" for f in row["required_flags"])
-        obs = ", ".join(f"{k}={v}" for k, v in row["observed_counts"].items())
-        lines.append(
-            f"| `{row['scenario']}` | {row['layer']} | {req} | {obs} | {row['standard_ref']} | **{row['status']}** |"
+        lat = (
+            "n/a"
+            if row.get("latency_samples_p50") is None
+            else f"{row['latency_samples_p50']} / {row['latency_ms_p50']:.1f}"
         )
+        lines.append(
+            f"| `{row['scenario']}` | {row['layer']} | {req} | {row.get('tp', 'n/a')} | "
+            f"{row.get('fp', 'n/a')} | {row.get('fn', 'n/a')} | {_fmt(row.get('precision'))} | "
+            f"{_fmt(row.get('recall'))} | {_fmt(row.get('f1'))} | {lat} | {row['standard_ref']} | "
+            f"**{row['status']}** |"
+        )
+
+    ev_eval = report.get("event_evaluation")
+    if isinstance(ev_eval, dict):
+        clean = ev_eval["clean_region"]
+        lines.extend(
+            [
+                "",
+                "## Clean-Region False Alarms",
+                "",
+                "| Metric | Value |",
+                "| :--- | :--- |",
+                f"| Clean wire items (outside fault spans) | {clean['items']} |",
+                f"| Flagged / rejected clean items | {clean['flagged_items']} / {clean['rejected_items']} |",
+                f"| Collateral rejections right after protocol attacks | {clean['collateral_rejected_items']} |",
+                f"| FP alarm episodes by flag | {clean['fp_episodes'] or 'none'} |",
+            ]
+        )
+
+    spans = report.get("fault_spans")
+    if isinstance(spans, list) and spans:
+        lines.extend(
+            [
+                "",
+                "## Ground-Truth Fault Spans",
+                "",
+                "| Scenario | Layer | Samples | Time (s) | Wire Items |",
+                "| :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for sp in spans:
+            lines.append(
+                f"| `{sp['scenario']}` | {sp['layer']} | `[{sp['start_sample']}:{sp['end_sample']})` | "
+                f"`[{sp['start_time_s']:.3f}, {sp['end_time_s']:.3f})` | `[{sp['wire_start']}:{sp['wire_end']})` |"
+            )
 
     lines.extend(
         [

@@ -6,3 +6,4 @@ artifacts_*/
 *.egg-info/
 dist/
 build/
+benchmarks/data/
