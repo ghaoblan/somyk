@@ -1,10 +1,10 @@
 # Somyk Core
 
-[![CI](https://github.com/toilacobemongmo/somyk/actions/workflows/ci.yml/badge.svg)](https://github.com/toilacobemongmo/somyk/actions/workflows/ci.yml)
+[![CI](https://github.com/ghaoblan/somyk/actions/workflows/ci.yml/badge.svg)](https://github.com/ghaoblan/somyk/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 
-Deterministic physiological data stream chaos fuzzer, real-time streaming sanitizer (`StreamGuard`), downstream clinical impact evaluator, and tamper-evident SHA-256 verification harness for engineering resilience testing of medical telemetry, with indicative mappings to **FDA 524B** and **ISO 14971** concerns.
+**Somyk** tests how wearable and medical telemetry pipelines hold up when biosignal streams go wrong. Feed it a clean ECG or EMG recording and it deterministically injects sensor faults (50/60 Hz hum, baseline drift, lead-off) alongside protocol and security attacks (packet drops, replay, CSV injection, forged BLE frames). Its real-time `StreamGuard` blocks integrity failures, flags signal-quality issues, measures downstream R-peak and heart-rate impact, and seals the run in a SHA-256 hash-chained audit report. Built in pure Python 3.10+ with zero runtime dependencies (`pytest` for tests, `wfdb` only for the optional PhysioNet benchmark), with indicative mappings to **FDA 524B** and **ISO 14971** engineering concerns.
 
 > [!IMPORTANT]
 > **Regulatory disclaimer.** Somyk is an engineering test harness. It is **not** a medical device,
@@ -13,8 +13,6 @@ Deterministic physiological data stream chaos fuzzer, real-time streaming saniti
 > or any other regulation or standard. Scenario-to-standard mappings are indicative engineering
 > labels, not regulatory determinations. Any use of its outputs in a regulatory submission is the
 > sole responsibility of the manufacturer and its qualified regulatory and clinical experts.
-
-**Zero third-party runtime dependencies** (pure Python 3.10+ standard library; `pytest` for tests, `wfdb` only for the optional PhysioNet benchmark).
 
 ## Architecture
 

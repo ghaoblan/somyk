@@ -11,7 +11,7 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
-    { name = "toilacobemongmo", email = "ghao.blan@outlook.com" },
+    { name = "ghaoblan", email = "ghao.blan@outlook.com" },
 ]
 keywords = [
     "ecg",
@@ -47,9 +47,9 @@ bench = ["wfdb>=4.1"]
 somyk = "somyk.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/toilacobemongmo/somyk"
-Repository = "https://github.com/toilacobemongmo/somyk"
-Issues = "https://github.com/toilacobemongmo/somyk/issues"
+Homepage = "https://github.com/ghaoblan/somyk"
+Repository = "https://github.com/ghaoblan/somyk"
+Issues = "https://github.com/ghaoblan/somyk/issues"
 
 [tool.setuptools.packages.find]
 include = ["somyk*"]
