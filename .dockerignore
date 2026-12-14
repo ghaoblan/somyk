@@ -1,0 +1,11 @@
+.git/
+.github/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+artifacts/
+artifacts_*/
+benchmarks/data/
+dist/
+build/
+*.egg-info/

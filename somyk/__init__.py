@@ -47,6 +47,13 @@ from somyk.guard import (
     StreamGuard,
 )
 from somyk.qrs import BeatMatch, detect_qrs, match_beats
+from somyk.sbom import (
+    CYCLONEDX_SPEC_VERSION,
+    SPDX_VERSION,
+    build_cyclonedx_sbom,
+    build_spdx_sbom,
+    write_sbom,
+)
 from somyk.protocol import (
     BLE_AUTH_VERSION,
     BLE_VERSION,
@@ -79,6 +86,7 @@ __all__ = [
     "BaselineWanderTracker",
     "BeatMatch",
     "CRYPTO_SCENARIOS",
+    "CYCLONEDX_SPEC_VERSION",
     "ClinicalImpactReport",
     "DetectionEvaluation",
     "FaultSpan",
@@ -97,6 +105,7 @@ __all__ = [
     "RPeakImpactReport",
     "SCHEMA_VERSION",
     "SIGNAL_SCENARIOS",
+    "SPDX_VERSION",
     "Sample",
     "StreamGuard",
     "UDP_EOF_SENTINEL",
@@ -104,6 +113,8 @@ __all__ = [
     "UDPGatewayReceiver",
     "build_audit_chain",
     "build_audit_report",
+    "build_cyclonedx_sbom",
+    "build_spdx_sbom",
     "clean_region_summary",
     "compute_fault_spans",
     "detect_qrs",
@@ -129,4 +140,5 @@ __all__ = [
     "unpack_ble_frame",
     "verify_audit_report",
     "write_audit_artifacts",
+    "write_sbom",
 ]

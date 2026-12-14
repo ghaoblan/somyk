@@ -154,6 +154,23 @@ Verify tamper-evident audit report integrity:
 somyk verify --report artifacts/audit_report.json
 ```
 
+Export a CycloneDX 1.5 or SPDX 2.3 JSON Software Bill of Materials (SBOM):
+
+```bash
+somyk sbom --format cyclonedx --output artifacts/sbom.cdx.json
+somyk sbom --format spdx --output artifacts/sbom.spdx.json
+# Reproducible stdout export including installed Python environment packages:
+somyk sbom --deterministic --include-env --output -
+```
+
+Run in Docker (non-root `python:3.12-slim` image):
+
+```bash
+docker build -t somyk-core .
+docker run --rm somyk-core run --input samples/ecg_sample.csv --scenario all --out-dir /tmp/out
+docker run --rm somyk-core sbom --format cyclonedx --output - > sbom.cdx.json
+```
+
 Run the test suite (CI/shared-CPU safe: enforces a generous 10 ms per-item sanity latency guard):
 
 ```bash

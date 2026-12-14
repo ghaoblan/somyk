@@ -45,5 +45,28 @@ jobs:
           somyk stream --loopback --transport ble --auth-key ci-secret-key --out-dir artifacts_ci_udp
           somyk verify --report artifacts_ci_udp/audit_report.json
 
+      - name: Run SBOM export verification (CycloneDX 1.5 + SPDX 2.3)
+        run: |
+          somyk sbom --format cyclonedx --output artifacts_ci_sbom/sbom.cdx.json
+          somyk sbom --format spdx --output artifacts_ci_sbom/sbom.spdx.json
+
       - name: Build distribution wheel
         run: python -m pip wheel --no-deps --no-build-isolation . -w dist
+
+  docker:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build container image
+        run: docker build -t somyk-core:ci .
+
+      - name: Smoke-test somyk run inside container
+        run: docker run --rm somyk-core:ci run --input samples/ecg_sample.csv --scenario all --out-dir /tmp/out
+
+      - name: Verify SBOM export inside container
+        run: |
+          docker run --rm somyk-core:ci sbom --format cyclonedx --output - > sbom.cdx.json
+          python3 -c "import json; d=json.load(open('sbom.cdx.json')); assert d['bomFormat']=='CycloneDX'"
